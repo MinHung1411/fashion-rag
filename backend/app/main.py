@@ -100,7 +100,14 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 def serve_spa():
     index_path = os.path.join(STATIC_DIR, "index.html")
     if os.path.exists(index_path):
-        return FileResponse(index_path)
+        return FileResponse(
+            index_path,
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
     return {"message": "Fashion RAG API is operational. Frontend index.html not yet generated."}
 
 @app.get("/health")

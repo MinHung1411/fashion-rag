@@ -3,6 +3,8 @@ from typing import List, Optional, Dict, Any
 import json
 import asyncio
 import base64
+import logging
+import re
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -292,25 +294,29 @@ async def send_message_stream(
     db.refresh(asst_msg)
 
     async def event_generator():
-        meta_event = {
-            "type": "retrieved",
-            "message_id": asst_msg.id,
-            "products": rag_result["products"],
-            "grounding_status": rag_result["grounding"]["status"],
-            "matched_terms": rag_result["grounding"]["matched_terms"],
-            "latency": rag_result["latency"],
-            "filters": rag_result.get("filters", {}),
-            "is_outfit": rag_result.get("is_outfit", False),
-            "title": conv.title
-        }
-        yield f"data: {json.dumps(meta_event, ensure_ascii=False)}\n\n"
+        try:
+            meta_event = {
+                "type": "retrieved",
+                "message_id": asst_msg.id,
+                "products": rag_result["products"],
+                "grounding_status": rag_result["grounding"]["status"],
+                "matched_terms": rag_result["grounding"]["matched_terms"],
+                "latency": rag_result["latency"],
+                "filters": rag_result.get("filters", {}),
+                "is_outfit": rag_result.get("is_outfit", False),
+                "title": conv.title
+            }
+            yield f"data: {json.dumps(meta_event, ensure_ascii=False)}\n\n"
 
-        tokens = re.findall(r"\S+\s*|\n+", full_answer)
-        for chunk in tokens:
-            yield f"data: {json.dumps({'type': 'token', 'token': chunk}, ensure_ascii=False)}\n\n"
-            await asyncio.sleep(0.015)
+            tokens = re.findall(r"\S+\s*|\n+", full_answer)
+            for chunk in tokens:
+                yield f"data: {json.dumps({'type': 'token', 'token': chunk}, ensure_ascii=False)}\n\n"
+                await asyncio.sleep(0.015)
 
-        yield f"data: {json.dumps({'type': 'done', 'message_id': asst_msg.id}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'message_id': asst_msg.id}, ensure_ascii=False)}\n\n"
+        except Exception as stream_err:
+            logging.getLogger(__name__).exception("SSE stream error: %s", stream_err)
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(stream_err)}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 

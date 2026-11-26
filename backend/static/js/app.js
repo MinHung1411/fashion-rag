@@ -575,31 +575,34 @@ document.addEventListener('alpine:init', () => {
 
           for (const line of lines) {
             if (line.startsWith('data: ')) {
+              let event = null;
               try {
-                const event = JSON.parse(line.slice(6));
-                if (event.type === 'retrieved') {
-                  asstRef.retrieved_products = event.products || [];
-                  asstRef.grounding_status = event.grounding_status;
-                  asstRef.matched_terms = event.matched_terms || [];
-                  asstRef.latency = event.latency;
-                  asstRef.filters = event.filters || {};
-                  asstRef.is_outfit = event.is_outfit || false;
-                  if (event.title) {
-                    this.activeConversationTitle = event.title;
-                    const convIdx = this.conversations.findIndex(c => c.id === this.activeConversationId);
-                    if (convIdx !== -1) this.conversations[convIdx].title = event.title;
-                  }
-                  this.$nextTick(() => this.scrollToBottom());
-                } else if (event.type === 'token') {
-                  asstRef.content += event.token;
-                  this.$nextTick(() => this.scrollToBottom());
-                } else if (event.type === 'done') {
-                  asstRef.id = event.message_id || asstRef.id;
-                  const convIdx = this.conversations.findIndex(c => c.id === this.activeConversationId);
-                  if (convIdx !== -1) this.conversations[convIdx].last_message = asstRef.content;
-                }
+                event = JSON.parse(line.slice(6));
               } catch (parseErr) {
-                // ignore keep reading
+                continue;
+              }
+              if (event.type === 'retrieved') {
+                asstRef.retrieved_products = event.products || [];
+                asstRef.grounding_status = event.grounding_status;
+                asstRef.matched_terms = event.matched_terms || [];
+                asstRef.latency = event.latency;
+                asstRef.filters = event.filters || {};
+                asstRef.is_outfit = event.is_outfit || false;
+                if (event.title) {
+                  this.activeConversationTitle = event.title;
+                  const convIdx = this.conversations.findIndex(c => c.id === this.activeConversationId);
+                  if (convIdx !== -1) this.conversations[convIdx].title = event.title;
+                }
+                this.$nextTick(() => this.scrollToBottom());
+              } else if (event.type === 'token') {
+                asstRef.content += event.token;
+                this.$nextTick(() => this.scrollToBottom());
+              } else if (event.type === 'done') {
+                asstRef.id = event.message_id || asstRef.id;
+                const convIdx = this.conversations.findIndex(c => c.id === this.activeConversationId);
+                if (convIdx !== -1) this.conversations[convIdx].last_message = asstRef.content;
+              } else if (event.type === 'error') {
+                throw new Error(event.detail || 'Stream server error');
               }
             }
           }
