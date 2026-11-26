@@ -7,7 +7,14 @@ document.addEventListener('alpine:init', () => {
   Alpine.data('fashionApp', () => ({
     // Auth State
     token: localStorage.getItem('fashion_token') || '',
-    currentUser: JSON.parse(localStorage.getItem('fashion_user') || 'null'),
+    currentUser: (() => {
+      try {
+        return JSON.parse(localStorage.getItem('fashion_user') || 'null');
+      } catch {
+        return null;
+      }
+    })(),
+    _refreshingAuthPromise: null,
     showAuthModal: false,
     authMode: 'login', // 'login' | 'register'
     authForm: {
@@ -60,15 +67,20 @@ document.addEventListener('alpine:init', () => {
         this.isDarkMode = savedTheme === 'dark';
       }
 
-      await this.fetchStats();
-      await this.fetchExamples();
-      await this.fetchFilters();
+      await Promise.all([this.fetchStats(), this.fetchExamples(), this.fetchFilters()]);
 
-      if (this.token && this.currentUser) {
-        await this.loadConversations();
+      if (this.token) {
+        const meRes = await this.fetchWithAuth('/api/auth/me');
+        if (meRes && meRes.ok) {
+          this.currentUser = await meRes.json();
+          localStorage.setItem('fashion_user', JSON.stringify(this.currentUser));
+          await this.loadConversations();
+        } else {
+          await this.quickDemoLogin(true);
+        }
       } else {
         // Quick auto-login with demo for frictionless first visit
-        await this.quickDemoLogin();
+        await this.quickDemoLogin(true);
       }
 
       // Hotkey Ctrl+K / Cmd+K for new chat
@@ -170,7 +182,46 @@ document.addEventListener('alpine:init', () => {
       }
     },
 
-    async quickDemoLogin() {
+    async refreshSession() {
+      if (this._refreshingAuthPromise) {
+        return this._refreshingAuthPromise;
+      }
+      this._refreshingAuthPromise = (async () => {
+        this.token = '';
+        localStorage.removeItem('fashion_token');
+        localStorage.removeItem('fashion_user');
+        return await this.quickDemoLogin(false);
+      })();
+      try {
+        return await this._refreshingAuthPromise;
+      } finally {
+        this._refreshingAuthPromise = null;
+      }
+    },
+
+    async fetchWithAuth(url, options = {}) {
+      const buildHeaders = () => {
+        const headers = { ...(options.headers || {}) };
+        if (this.token) {
+          headers['Authorization'] = `Bearer ${this.token}`;
+        }
+        if (!(options.body instanceof FormData) && !headers['Content-Type']) {
+          headers['Content-Type'] = 'application/json';
+        }
+        return headers;
+      };
+
+      let res = await fetch(url, { ...options, headers: buildHeaders() });
+      if (res.status === 401) {
+        const ok = await this.refreshSession();
+        if (ok) {
+          res = await fetch(url, { ...options, headers: buildHeaders() });
+        }
+      }
+      return res;
+    },
+
+    async quickDemoLogin(loadHistory = true) {
       try {
         let guestId = localStorage.getItem('fashion_guest_id');
         if (!guestId) {
@@ -190,11 +241,15 @@ document.addEventListener('alpine:init', () => {
           localStorage.setItem('fashion_token', this.token);
           localStorage.setItem('fashion_user', JSON.stringify(this.currentUser));
           this.showAuthModal = false;
-          await this.loadConversations();
+          if (loadHistory) {
+            await this.loadConversations();
+          }
+          return true;
         }
       } catch (e) {
         console.error('Quick demo error:', e);
       }
+      return false;
     },
 
     logout() {
@@ -212,7 +267,7 @@ document.addEventListener('alpine:init', () => {
     async loadConversations() {
       if (!this.token) return;
       try {
-        const res = await fetch('/api/conversations', { headers: this.authHeaders });
+        const res = await this.fetchWithAuth('/api/conversations');
         if (res.ok) {
           this.conversations = await res.json();
           // Fresh clean start! Always ensure activeConversationId is null on entry
@@ -225,19 +280,26 @@ document.addEventListener('alpine:init', () => {
       }
     },
 
-    selectConversation(convId) {
+    async selectConversation(convId) {
       this.activeConversationId = convId;
       const conv = this.conversations.find(c => c.id === convId);
       if (conv) this.activeConversationTitle = conv.title;
 
-      fetch(`/api/conversations/${convId}`, { headers: this.authHeaders })
-        .then(res => res.json())
-        .then(data => {
-          this.messages = data.messages || [];
-          this.activeConversationTitle = data.title;
-          this.$nextTick(() => this.scrollToBottom());
-        })
-        .catch(e => console.error('Error fetching conversation details:', e));
+      try {
+        const res = await this.fetchWithAuth(`/api/conversations/${convId}`);
+        if (!res.ok) {
+          if (res.status === 404) {
+            await this.loadConversations();
+          }
+          return;
+        }
+        const data = await res.json();
+        this.messages = data.messages || [];
+        this.activeConversationTitle = data.title;
+        this.$nextTick(() => this.scrollToBottom());
+      } catch (e) {
+        console.error('Error fetching conversation details:', e);
+      }
     },
 
     createNewConversation() {
@@ -254,10 +316,7 @@ document.addEventListener('alpine:init', () => {
     async clearAllConversations() {
       if (!confirm('Bạn có chắc chắn muốn xóa toàn bộ lịch sử trò chuyện không?')) return;
       try {
-        const res = await fetch('/api/conversations', {
-          method: 'DELETE',
-          headers: this.authHeaders
-        });
+        const res = await this.fetchWithAuth('/api/conversations', { method: 'DELETE' });
         if (res.ok) {
           this.conversations = [];
           this.createNewConversation();
@@ -272,10 +331,7 @@ document.addEventListener('alpine:init', () => {
       if (!confirm('Bạn có chắc chắn muốn xóa cuộc trò chuyện này?')) return;
 
       try {
-        const res = await fetch(`/api/conversations/${convId}`, {
-          method: 'DELETE',
-          headers: this.authHeaders
-        });
+        const res = await this.fetchWithAuth(`/api/conversations/${convId}`, { method: 'DELETE' });
         if (res.ok) {
           this.conversations = this.conversations.filter(c => c.id !== convId);
           if (this.activeConversationId === convId) {
@@ -298,9 +354,8 @@ document.addEventListener('alpine:init', () => {
       if (!newTitle || !newTitle.trim()) return;
 
       try {
-        const res = await fetch(`/api/conversations/${convId}`, {
+        const res = await this.fetchWithAuth(`/api/conversations/${convId}`, {
           method: 'PATCH',
-          headers: this.authHeaders,
           body: JSON.stringify({ title: newTitle.trim() })
         });
         if (res.ok) {
@@ -312,6 +367,23 @@ document.addEventListener('alpine:init', () => {
       } catch (e) {
         console.error('Error renaming conversation:', e);
       }
+    },
+
+    async ensureActiveConversation(titleHint) {
+      if (this.activeConversationId) return this.activeConversationId;
+      const convTitle = titleHint ? (titleHint.slice(0, 36) + (titleHint.length > 36 ? '...' : '')) : 'Tìm kiếm hình ảnh';
+      const createRes = await this.fetchWithAuth('/api/conversations', {
+        method: 'POST',
+        body: JSON.stringify({ title: convTitle })
+      });
+      if (!createRes.ok) {
+        throw new Error('Không thể khởi tạo phiên trò chuyện mới.');
+      }
+      const newConv = await createRes.json();
+      this.conversations.unshift(newConv);
+      this.activeConversationId = newConv.id;
+      this.activeConversationTitle = newConv.title;
+      return newConv.id;
     },
 
     useExample(query) {
@@ -343,34 +415,32 @@ document.addEventListener('alpine:init', () => {
       if ((!query && !hasImage) || this.isGenerating) return;
 
       if (!this.token) {
-        this.showAuthModal = true;
-        return;
+        const loggedIn = await this.quickDemoLogin(false);
+        if (!loggedIn) {
+          this.showAuthModal = true;
+          return;
+        }
       }
 
-      // Ensure active conversation
-      if (!this.activeConversationId) {
-        try {
-          const convTitle = query ? (query.slice(0, 36) + (query.length > 36 ? '...' : '')) : 'Tìm kiếm hình ảnh';
-          const createRes = await fetch('/api/conversations', {
-            method: 'POST',
-            headers: this.authHeaders,
-            body: JSON.stringify({ title: convTitle })
-          });
-          if (createRes.ok) {
-            const newConv = await createRes.json();
-            this.conversations.unshift(newConv);
-            this.activeConversationId = newConv.id;
-            this.activeConversationTitle = newConv.title;
-          }
-        } catch (e) {
-          console.error('Error creating conversation:', e);
-        }
+      // Ensure valid active conversation before posting messages
+      let convId = null;
+      try {
+        convId = await this.ensureActiveConversation(query);
+      } catch (convErr) {
+        console.error('Error creating conversation:', convErr);
+        this.messages.push({
+          id: Date.now(),
+          sender: 'assistant',
+          content: '⚠️ Không thể khởi tạo phiên trò chuyện (máy chủ đang khởi động hoặc phiên đã hết hạn). Vui lòng tải lại trang.',
+          created_at: new Date().toISOString()
+        });
+        return;
       }
 
       // Optimistic user message
       const tempUserMsg = {
         id: Date.now(),
-        conversation_id: this.activeConversationId,
+        conversation_id: convId,
         sender: 'user',
         content: query || 'Tìm kiếm sản phẩm tương tự bằng hình ảnh',
         image_url: this.selectedImagePreview || null,
@@ -387,18 +457,32 @@ document.addEventListener('alpine:init', () => {
       // If user uploaded an image -> Visual Search endpoint
       if (hasImage && capturedImageFile) {
         try {
-          const formData = new FormData();
-          formData.append('file', capturedImageFile);
-          if (query) formData.append('query', query);
-          formData.append('top_k', this.settings.top_k);
-          if (this.settings.gender_filter) formData.append('gender_filter', this.settings.gender_filter);
-          if (this.settings.category_filter) formData.append('category_filter', this.settings.category_filter);
+          const buildForm = () => {
+            const formData = new FormData();
+            formData.append('file', capturedImageFile);
+            if (query) formData.append('query', query);
+            formData.append('top_k', this.settings.top_k);
+            if (this.settings.gender_filter) formData.append('gender_filter', this.settings.gender_filter);
+            if (this.settings.category_filter) formData.append('category_filter', this.settings.category_filter);
+            return formData;
+          };
 
-          const res = await fetch(`/api/conversations/${this.activeConversationId}/messages/image`, {
+          let res = await this.fetchWithAuth(`/api/conversations/${this.activeConversationId}/messages/image`, {
             method: 'POST',
-            headers: { 'Authorization': `Bearer ${this.token}` },
-            body: formData
+            body: buildForm()
           });
+
+          if (res.status === 404) {
+            // Conversation vanished after server restart -> recreate cleanly and retry
+            this.conversations = this.conversations.filter(c => c.id !== this.activeConversationId);
+            this.activeConversationId = null;
+            const newId = await this.ensureActiveConversation(query);
+            tempUserMsg.conversation_id = newId;
+            res = await this.fetchWithAuth(`/api/conversations/${newId}/messages/image`, {
+              method: 'POST',
+              body: buildForm()
+            });
+          }
 
           if (res.ok) {
             const asstMsg = await res.json();
@@ -449,16 +533,30 @@ document.addEventListener('alpine:init', () => {
       const asstRef = this.messages[this.messages.length - 1];
 
       try {
-        const res = await fetch(`/api/conversations/${this.activeConversationId}/messages/stream`, {
-          method: 'POST',
-          headers: this.authHeaders,
-          body: JSON.stringify({
-            content: query,
-            top_k: this.settings.top_k,
-            gender_filter: this.settings.gender_filter || null,
-            category_filter: this.settings.category_filter || null
-          })
+        const streamBody = JSON.stringify({
+          content: query,
+          top_k: this.settings.top_k,
+          gender_filter: this.settings.gender_filter || null,
+          category_filter: this.settings.category_filter || null
         });
+
+        let res = await this.fetchWithAuth(`/api/conversations/${this.activeConversationId}/messages/stream`, {
+          method: 'POST',
+          body: streamBody
+        });
+
+        if (res.status === 404) {
+          // Conversation wiped by Space restart -> create fresh one and retry cleanly
+          this.conversations = this.conversations.filter(c => c.id !== this.activeConversationId);
+          this.activeConversationId = null;
+          const newId = await this.ensureActiveConversation(query);
+          tempUserMsg.conversation_id = newId;
+          asstRef.conversation_id = newId;
+          res = await this.fetchWithAuth(`/api/conversations/${newId}/messages/stream`, {
+            method: 'POST',
+            body: streamBody
+          });
+        }
 
         if (!res.ok) {
           throw new Error('Không thể kết nối luồng trả lời.');

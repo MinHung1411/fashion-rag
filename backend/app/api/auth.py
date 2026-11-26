@@ -2,6 +2,7 @@ from typing import Optional, Dict, Any
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, status, Body
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from ..core.database import get_db
 from ..core.security import hash_password, verify_password, create_access_token
 from ..models.user import User
@@ -64,7 +65,8 @@ def login(login_in: UserLogin, db: Session = Depends(get_db)):
 def quick_demo_login(payload: Optional[Dict[str, Any]] = Body(default=None), db: Session = Depends(get_db)):
     guest_id = (payload or {}).get("guest_id")
     if guest_id:
-        clean_guest = "guest_" + "".join(c for c in guest_id if c.isalnum())[:16]
+        suffix = "".join(c for c in guest_id.removeprefix("guest_") if c.isalnum())[:16]
+        clean_guest = f"guest_{suffix or uuid.uuid4().hex[:8]}"
         user = db.query(User).filter(User.username == clean_guest).first()
         if not user:
             user = User(
@@ -75,9 +77,13 @@ def quick_demo_login(payload: Optional[Dict[str, Any]] = Body(default=None), db:
                 avatar=f"https://api.dicebear.com/7.x/bottts/svg?seed={clean_guest}",
                 is_active=True
             )
-            db.add(user)
-            db.commit()
-            db.refresh(user)
+            try:
+                db.add(user)
+                db.commit()
+                db.refresh(user)
+            except IntegrityError:
+                db.rollback()
+                user = db.query(User).filter(User.username == clean_guest).first()
     else:
         user = db.query(User).filter(User.username == "demo").first()
         if not user:
@@ -89,9 +95,13 @@ def quick_demo_login(payload: Optional[Dict[str, Any]] = Body(default=None), db:
                 avatar="https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80",
                 is_active=True
             )
-            db.add(user)
-            db.commit()
-            db.refresh(user)
+            try:
+                db.add(user)
+                db.commit()
+                db.refresh(user)
+            except IntegrityError:
+                db.rollback()
+                user = db.query(User).filter(User.username == "demo").first()
 
     token = create_access_token(subject=user.id)
     return Token(access_token=token, user=UserOut.model_validate(user))

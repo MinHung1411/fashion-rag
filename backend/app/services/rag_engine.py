@@ -138,53 +138,57 @@ class RagEngine:
         if self._initialized:
             return
 
-        logger.info(f"Initializing RAG Engine on device: {self.device}")
-        
-        # 1. Ensure catalog is ready
-        catalog_service.initialize()
-        
-        # 2. Build category vocabulary for filter extraction
-        df = catalog_service.df
-        if df is not None:
-            vocab = set(df["masterCategory"]) | set(df["subCategory"]) | set(df["articleType"]) | set(df["baseColour"])
-            self._category_vocab = sorted([c for c in vocab if c and len(c) > 2], key=len, reverse=True)
+        with self._lock:
+            if self._initialized:
+                return
 
-        # 3. Load FAISS index
-        if not os.path.exists(settings.FAISS_PATH):
-            from huggingface_hub import hf_hub_download
-            logger.info("Downloading FAISS index from HF...")
-            hf_hub_download(
-                repo_id=settings.HF_SPACE_REPO,
-                filename="fashion_clip_image.faiss",
-                repo_type="space",
-                local_dir=settings.DATA_CACHE_DIR
-            )
+            logger.info(f"Initializing RAG Engine on device: {self.device}")
             
-        logger.info(f"Loading FAISS index from {settings.FAISS_PATH}...")
-        try:
-            with open(settings.FAISS_PATH, "rb") as f:
-                index_bytes = f.read()
-            arr = np.frombuffer(index_bytes, dtype=np.uint8)
-            self.faiss_index = faiss.deserialize_index(arr)
-        except Exception as e:
-            logger.warning(f"deserialize_index notice: {e}, attempting direct read_index...")
-            self.faiss_index = faiss.read_index(settings.FAISS_PATH)
-        logger.info(f"FAISS index loaded with {self.faiss_index.ntotal} vectors.")
+            # 1. Ensure catalog is ready
+            catalog_service.initialize()
+            
+            # 2. Build category vocabulary for filter extraction
+            df = catalog_service.df
+            if df is not None:
+                vocab = set(df["masterCategory"]) | set(df["subCategory"]) | set(df["articleType"]) | set(df["baseColour"])
+                self._category_vocab = sorted([c for c in vocab if c and len(c) > 2], key=len, reverse=True)
 
-        # 4. Load CLIP model
-        logger.info(f"Loading CLIP model: {settings.CLIP_CKPT}...")
-        self.clip_processor = CLIPProcessor.from_pretrained(settings.CLIP_CKPT)
-        self.clip_model = CLIPModel.from_pretrained(
-            settings.CLIP_CKPT,
-            torch_dtype=torch.float16 if self.device == "cuda" else torch.float32
-        ).to(self.device).eval()
-        logger.info("CLIP loaded successfully.")
+            # 3. Load FAISS index
+            if not os.path.exists(settings.FAISS_PATH):
+                from huggingface_hub import hf_hub_download
+                logger.info("Downloading FAISS index from HF...")
+                hf_hub_download(
+                    repo_id=settings.HF_SPACE_REPO,
+                    filename="fashion_clip_image.faiss",
+                    repo_type="space",
+                    local_dir=settings.DATA_CACHE_DIR
+                )
+                
+            logger.info(f"Loading FAISS index from {settings.FAISS_PATH}...")
+            try:
+                with open(settings.FAISS_PATH, "rb") as f:
+                    index_bytes = f.read()
+                arr = np.frombuffer(index_bytes, dtype=np.uint8)
+                self.faiss_index = faiss.deserialize_index(arr)
+            except Exception as e:
+                logger.warning(f"deserialize_index notice: {e}, attempting direct read_index...")
+                self.faiss_index = faiss.read_index(settings.FAISS_PATH)
+            logger.info(f"FAISS index loaded with {self.faiss_index.ntotal} vectors.")
 
-        # 5. Start background loading for Flan-T5 model
-        self._start_async_t5_loader()
+            # 4. Load CLIP model
+            logger.info(f"Loading CLIP model: {settings.CLIP_CKPT}...")
+            self.clip_processor = CLIPProcessor.from_pretrained(settings.CLIP_CKPT)
+            self.clip_model = CLIPModel.from_pretrained(
+                settings.CLIP_CKPT,
+                torch_dtype=torch.float16 if self.device == "cuda" else torch.float32
+            ).to(self.device).eval()
+            logger.info("CLIP loaded successfully.")
 
-        self._initialized = True
-        logger.info("RAG Engine core initialized.")
+            # 5. Start background loading for Flan-T5 model
+            self._start_async_t5_loader()
+
+            self._initialized = True
+            logger.info("RAG Engine core initialized.")
 
     def _start_async_t5_loader(self):
         def _loader():
